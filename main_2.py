@@ -2,7 +2,6 @@ import csv
 from trviz.decomposer import Decomposer
 from difflib import SequenceMatcher
 import gzip
-import csv
 import sys
 from Bio import SeqIO
 import argparse
@@ -34,10 +33,12 @@ parser = argparse.ArgumentParser(description="Process trap product")
 parser.add_argument("fastq_gz_file", help="Input FASTQ.gz file")
 # optional - if the name too long leme know
 parser.add_argument("--output_name", default="output_parse",help="Output file header (default: output_parse)")
-parser.add_argument("--max_seq_length", type=int, default=96,help="Maximum sequence length (default: 96)")
-parser.add_argument("--max_chunk_len", type=int, default=10,help="Maximum chunk length (default: 10)")
-parser.add_argument("--min_chunk_len", type=int, default=4, help="Minimum chunk length (default: 4)")
-parser.add_argument("--max_mutation", type=int, default=2,help="Allowed mutations (default: 2)")
+parser.add_argument("--max_seq_length", type=int, default=96,help="Reads longer than this are skipped; reads of exactly this length are kept (default: 96)")
+parser.add_argument("--max_chunk_len", type=int, default=10,help="A chunk must be shorter than this to be kept, i.e. the bound is exclusive (default: 10)")
+parser.add_argument("--min_chunk_len", type=int, default=4, help="A chunk must be longer than this to be kept, i.e. the bound is exclusive (default: 4)")
+parser.add_argument("--max_mutation", type=int, default=2,help="Maximum differences from the motif for a chunk to be kept, inclusive (default: 2)")
+parser.add_argument("--verbose", action="store_true",
+                    help="Print the per-read decomposition log (several lines per read; off by default)")
 
 args = parser.parse_args()
 
@@ -48,6 +49,7 @@ max_sequence_length = args.max_seq_length
 max_chunk_len = args.max_chunk_len
 min_chunk_len = args.min_chunk_len
 allowed_mutations = args.max_mutation
+verbose = args.verbose
 
 include_chunks = True  # Always print all columns to TSV file
 
@@ -75,10 +77,20 @@ def classify_mutation(a, b,chunk_index, total_chunks):
     """
     Classifies the type of mutation between the motif of interest and the TRAP product.
     inputs:
-        a (str): Original sequence (motif).
-        b (str): Mutated sequence (TRAP product).
+        a (str): chunk of the TRAP product (this is how the function is called).
+        b (str): the perfect motif.
     
-    then return list: A list of mutation descriptions (substitution, insertion, or deletion).
+    then return list: A list of mutation descriptions (substitution, insertion, or deletion),
+    written from the point of view of the product:
+        {pos}_S_{motif base}{product base}   substitution
+        {pos}_D_{motif bases}                motif base(s) missing from the product
+        {pos}_I_{product base}               extra base in the product
+    Positions for S and I are in the chunk, positions for D are in the motif.
+
+    Note: difflib.SequenceMatcher is a longest-matching-block comparison, not a
+    minimum edit distance. In a 'replace' block whose two sides differ in length
+    only len(chunk side) changes are counted, so a chunk that is shorter than the
+    motif at that point is under-counted.
     """
     mutations = []
     s = SequenceMatcher(None, a, b)
@@ -127,8 +139,8 @@ def classify_mutation(a, b,chunk_index, total_chunks):
 
 def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
     """
-    Analyzes each sequence in the sequence list, determines motif by C/G content,
-    and identifies mutations relative to the chosen motif.
+    Analyzes each sequence in the sequence list, picks the motif orientation from
+    the A/T content of the read, and identifies mutations relative to that motif.
     
     seq_list (list): List of tuples (ID, sequence) to be analyzed.
     default_motif (str): Default motif to use if C and G counts are equal.
@@ -147,16 +159,30 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
     if count_A_motif < count_T_motif: # initial motif is T
         motif_T=default_motif
         motif_A=default_motif.translate(trans_table)[::-1]
-    print("motif_T", motif_T)
-    print("motif_A",motif_A)
+    if verbose:
+        print("motif_T", motif_T)
+        print("motif_A",motif_A)
+
+    # One decomposer for the whole run (it used to be rebuilt for every read)
+    tr_decomposer = Decomposer()
+    # TRAP libraries are dominated by identical reads; analyse each distinct
+    # sequence once and reuse the result.
+    cache = {}
 
     for seq_id, seq in seq_list:
-        # Only analyze sequences that are exactly max_sequence_length bp
-        print("max_sequence_length",max_sequence_length)
+        # Only analyze sequences that are at most max_sequence_length bp
         if max_sequence_length is not None and len(seq) > max_sequence_length:
             continue  # Skip sequences larger than 96 or any value of max seq len. bp
         seq_to_analyze = seq
-        print(f"\nWorking on: {seq_id}")
+        if verbose:
+            print(f"\nWorking on: {seq_id}")
+
+        cached = cache.get(seq)
+        if cached is not None:
+            row = dict(cached)
+            row["Sequence_ID"] = seq_id
+            all_rows.append(row)
+            continue
 
         # TRviz raises ValueError on any base other than A/C/G/T (e.g. N), which
         # used to abort the whole sample before any output was written. Keep the
@@ -178,7 +204,7 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
             })
             continue
 
-        # Determine motif based on C and G count for the first 50bp
+        # Determine strand from the A and T counts of the read
         count_A = seq_to_analyze.count("A")
         count_T = seq_to_analyze.count("T")
 
@@ -216,13 +242,14 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
         #     else:
         #         motif = "AACCGA"
         
-        print(f"Motif chosen for this sequence: {motif} (C={count_A}, G={count_T})")
+        if verbose:
+            print(f"Motif chosen for this sequence: {motif} (A={count_A}, T={count_T})")
 
-        # cut chunks using only the first 50bp
-        tr_decomposer = Decomposer()
+        # cut the whole read into chunks
         chunks = tr_decomposer.decompose(seq_to_analyze, motif)
 
-        print("chunks",chunks)
+        if verbose:
+            print("chunks",chunks)
 
         num_chunks = len(chunks)
         all_chunks = []
@@ -293,6 +320,7 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
             "problematic_ones": ";".join(problematic) # problematic one
         }
 
+        cache[seq] = row
         all_rows.append(row)
 
     return all_rows
@@ -408,7 +436,7 @@ seq_list=parse_fastq(fastq_gz_file)
 # run analysis for each motif
 all_results = []
 for motif_input in default_motifs:
-    print(f"Analyzing motif: {motif_input}")
+    print(f"Analyzing motif: {motif_input}", file=sys.stderr)
     rows = analyze_sequences(seq_list, motif_input, max_sequence_length)
     all_results.append((motif_input, rows))
 
