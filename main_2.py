@@ -420,7 +420,9 @@ def write_merged_results(output_file, all_results, include_chunks=True):
     
     # Write data to TSV file
     with open(output_file, mode="w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames, delimiter='\t')
+        # lineterminator="\n": the csv module writes Windows line endings (\r\n) by
+        # default, which leaves an invisible \r on the Class column for awk/grep/cut
+        writer = csv.DictWriter(file, fieldnames=fieldnames, delimiter='\t', lineterminator="\n")
         writer.writeheader() 
         writer.writerows(merged_rows) 
 
