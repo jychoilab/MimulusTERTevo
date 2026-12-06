@@ -35,8 +35,8 @@ import re
 import sys
 from collections import defaultdict
 
-# suffixes added by scripts 01 (_trimmed) and 04 (_unmapped)
-PIPELINE_SUFFIXES = ("_unmapped", "_trimmed")
+# suffixes added by scripts 01 (_trimmed), 04 (_unmapped) and 01b (_products)
+PIPELINE_SUFFIXES = ("_unmapped", "_trimmed", "_products")
 MATE_TAG = re.compile(r"^(?P<library>.+?)_(?P<mate>R[12])(?:_\d{3})?$")
 
 
