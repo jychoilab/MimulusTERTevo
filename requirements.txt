@@ -1,0 +1,8 @@
+# Python packages for main_2.py, 05b_make_read_counts.py and 06_normalized_Plots_TRAP_products.py
+# TRviz is pinned: newer releases decompose some reads differently (see README)
+trviz==1.2.0
+biopython
+numpy
+pandas
+scipy
+matplotlib
