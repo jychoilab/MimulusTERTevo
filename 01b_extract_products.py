@@ -6,10 +6,12 @@ An alternative to 01trimming_primeradopter.sh + 04extract_non_ecoli_reads.sh for
 getting the reads that go into main_2.py. A read is kept only if it has the
 structure of a TRAP amplicon:
 
-    read from the TS21 side:   TS21 | product | reverse complement of HisPR | adapter
-    read from the HisPR side:  HisPR | product | reverse complement of TS21 | adapter
+    read from the forward side:  forward primer | product | reverse primer, reverse complement | adapter
+    read from the reverse side:  reverse primer | product | forward primer, reverse complement | adapter
 
-and only the product is written out. Differences from the bbduk route:
+and only the product is written out. The primers default to TS21 (forward) and
+HisPR (reverse); give your own with --forward_primer and --reverse_primer.
+Differences from the bbduk route:
 
 * Both primers are required. With bbduk one primer hit anywhere was enough to
   shorten a read, so adapter read-through and other non-amplicon reads could
@@ -101,12 +103,13 @@ def find_3prime(read, start, primer_rc, adapter, min_len, max_err):
     return best[1], best[2]
 
 
-def extract(read, min_primer=12, max_err=0.1, adapter=ADAPTER):
+def extract(read, min_primer=12, max_err=0.1, adapter=ADAPTER, forward=TS21, reverse=HISPR):
     """
     Returns (side, product_start, product_end, len_5prime, len_3prime), or None if
-    the read does not have both primers. side is 'TS' or 'HIS'.
+    the read does not have both primers. side is 'forward' (the read starts with
+    the forward primer) or 'reverse' (it starts with the reverse primer).
     """
-    for side, p5, p3 in (("TS", TS21, revcomp(HISPR)), ("HIS", HISPR, revcomp(TS21))):
+    for side, p5, p3 in (("forward", forward, revcomp(reverse)), ("reverse", reverse, revcomp(forward))):
         n = find_5prime(read, p5, min_primer, max_err)
         if not n:
             continue
@@ -124,6 +127,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("fastq", help="Raw FASTQ file (.gz or plain), one mate")
     parser.add_argument("--out", required=True, help="Output FASTQ with the products (.gz or plain)")
+    parser.add_argument("--forward_primer", default=TS21,
+                        help="Forward (substrate) primer, 5' to 3' (default: TS21, %(default)s)")
+    parser.add_argument("--reverse_primer", default=HISPR,
+                        help="Reverse primer, 5' to 3' (default: HisPR, %(default)s)")
     parser.add_argument("--min_primer", type=int, default=12,
                         help="Shortest piece of a primer that is accepted (default: 12)")
     parser.add_argument("--max_error", type=float, default=0.1,
@@ -132,7 +139,15 @@ def main():
                         help="Start of the sequencing adapter that follows the amplicon (default: %(default)s)")
     args = parser.parse_args()
 
-    counts = {"reads": 0, "both_primers": 0, "TS": 0, "HIS": 0, "empty_product": 0, "written": 0}
+    forward = args.forward_primer.upper()
+    reverse = args.reverse_primer.upper()
+    for name, primer in (("--forward_primer", forward), ("--reverse_primer", reverse)):
+        if set(primer) - set("ACGT"):
+            sys.exit(f"ERROR: {name} must consist of A, C, G and T")
+        if len(primer) < args.min_primer:
+            sys.exit(f"ERROR: {name} is shorter than --min_primer ({args.min_primer})")
+
+    counts = {"reads": 0, "both_primers": 0, "forward": 0, "reverse": 0, "empty_product": 0, "written": 0}
     with open_text(args.fastq, "r") as fin, open_text(args.out, "w") as fout:
         while True:
             header = fin.readline()
@@ -142,7 +157,7 @@ def main():
             fin.readline()
             qual = fin.readline().rstrip("\n")
             counts["reads"] += 1
-            hit = extract(seq.upper(), args.min_primer, args.max_error, args.adapter)
+            hit = extract(seq.upper(), args.min_primer, args.max_error, args.adapter, forward, reverse)
             if hit is None:
                 continue
             side, a, b, n5, n3 = hit
@@ -158,7 +173,7 @@ def main():
     print("\t".join(counts))
     print("\t".join(str(v) for v in counts.values()))
     print(f"{counts['both_primers']} of {counts['reads']} reads have both primers "
-          f"({counts['TS']} from the TS21 side, {counts['HIS']} from the HisPR side); "
+          f"({counts['forward']} from the forward-primer side, {counts['reverse']} from the reverse-primer side); "
           f"{counts['empty_product']} have nothing between the primers; {counts['written']} products written",
           file=sys.stderr)
 

@@ -1,16 +1,16 @@
-@TS_side_full_primers side=TS primer5=21 primer3=34
+@TS_side_full_primers side=forward primer5=21 primer3=34
 TCGGTTTCGGTTTCGGTTTCGGTTTCGGTT
 +
 IIIIIIIIIIIIIIIIIIIIIIIIIIIIII
-@HisPR_side_full_primers side=HIS primer5=34 primer3=21
+@HisPR_side_full_primers side=reverse primer5=34 primer3=21
 AACCCGAAACCCGAAACCCGAAACCCGA
 +
 IIIIIIIIIIIIIIIIIIIIIIIIIIII
-@TS_side_short_HisPR side=TS primer5=21 primer3=23
+@TS_side_short_HisPR side=forward primer5=21 primer3=23
 TCGGTTTCGGTTTCGGTTTCGGTTTCGGTTTCGGTT
 +
 IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII
-@HisPR_side_short_HisPR side=HIS primer5=25 primer3=21
+@HisPR_side_short_HisPR side=reverse primer5=25 primer3=21
 AACCGAAACCGAAACCGAAACCGA
 +
 IIIIIIIIIIIIIIIIIIIIIIII
