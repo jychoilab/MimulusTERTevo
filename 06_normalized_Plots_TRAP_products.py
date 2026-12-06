@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import sys
 
 import pandas as pd
@@ -17,7 +18,7 @@ from scipy.stats import mannwhitneyu
 # --------------------------------------------------
 
 parser = argparse.ArgumentParser(
-    description="Normalize TRAP product counts to E. coli spike-in coverage, test and plot."
+    description="Normalize TRAP product counts to spike-in coverage, compare groups of libraries, and plot."
 )
 parser.add_argument(
     "infile", nargs="?", default="TRAP_read_counts.tsv",
@@ -27,6 +28,16 @@ parser.add_argument(
 parser.add_argument(
     "--outdir", default=".",
     help="Directory for the output tables and PDFs (default: current directory)"
+)
+parser.add_argument(
+    "--groups", default="car,lew,ver",
+    help="Comma-separated tags that tell the groups apart in the sample names, in plotting order "
+         "(default: car,lew,ver). Each sample name must contain exactly one of them"
+)
+parser.add_argument(
+    "--labels", default=None,
+    help="Comma-separated names to show for the groups, in the same order as --groups "
+         "(default: the tags themselves; Cardinalis,Lewisii,Verbenaceus for the default groups)"
 )
 args = parser.parse_args()
 
@@ -82,8 +93,12 @@ df.to_csv(
     index=False
 )
 
+# libraries analysed with a single repeat motif have no TR2 reads at all:
+# then only the combined plot is made
+single_motif = bool((df["TR2_reads"] == 0).all())
+
 # log10 of zero is -inf, which silently breaks the bar heights and error bars
-for col in ["TR1_plus_TR2", "TR1", "TR2"]:
+for col in (["TR1_plus_TR2"] if single_motif else ["TR1_plus_TR2", "TR1", "TR2"]):
     bad = df.loc[~(df[col] > 0), "Sample"].tolist()
     if bad:
         sys.exit(
@@ -97,29 +112,39 @@ for col in ["TR1_plus_TR2", "TR1", "TR2"]:
 # Species
 # --------------------------------------------------
 
+# the groups to compare (species in the Mimulus study; any grouping works)
+species_order = [g.strip() for g in args.groups.split(",") if g.strip()]
+
+if len(species_order) < 2 or len(set(species_order)) != len(species_order):
+    sys.exit("ERROR: --groups needs at least two different tags")
+
+if args.labels:
+    species_labels = [x.strip() for x in args.labels.split(",")]
+    if len(species_labels) != len(species_order):
+        sys.exit("ERROR: --labels must have as many names as --groups")
+elif species_order == ["car", "lew", "ver"]:
+    species_labels = ["Cardinalis", "Lewisii", "Verbenaceus"]
+else:
+    species_labels = list(species_order)
+
+n_groups = len(species_order)
+
+# longest tags first, so that a tag contained in another one cannot take its samples
+tag_pattern = "(" + "|".join(re.escape(g) for g in sorted(species_order, key=len, reverse=True)) + ")"
+
 df["Species"] = (
     df["Sample"]
-    .str.extract("(car|lew|ver)", expand=False)
+    .str.extract(tag_pattern, expand=False)
 )
 
-# a sample whose name has none of car/lew/ver used to be dropped from the plots without notice
+# a sample whose name has none of the tags used to be dropped from the plots without notice
 unassigned = df.loc[df["Species"].isna(), "Sample"].tolist()
 if unassigned:
-    sys.exit(f"ERROR: cannot tell the species (car/lew/ver) from sample name(s): {', '.join(map(str, unassigned))}")
+    sys.exit(f"ERROR: cannot tell the group ({'/'.join(species_order)}) from sample name(s): {', '.join(map(str, unassigned))}")
 
-
-species_order = [
-    "car",
-    "lew",
-    "ver"
-]
-
-
-species_labels = [
-    "Cardinalis",
-    "Lewisii",
-    "Verbenaceus"
-]
+empty = [g for g in species_order if not (df["Species"] == g).any()]
+if empty:
+    sys.exit(f"ERROR: no sample name contains the tag(s): {', '.join(empty)}")
 
 
 
@@ -227,7 +252,7 @@ def plot_TR1_plus_TR2(with_stars):
     )
 
 
-    x = np.arange(3)
+    x = np.arange(n_groups)
 
 
     ax.bar(
@@ -286,9 +311,9 @@ def plot_TR1_plus_TR2(with_stars):
         ymax=max(max(means)+max(sds), temp["log10"].max())+0.1
 
 
-        for k in range(3):
+        for k in range(n_groups):
 
-            for j in range(k+1,3):
+            for j in range(k+1,n_groups):
 
                 g1=temp[
                     temp.Species==species_order[k]
@@ -388,7 +413,7 @@ def plot_TR1_vs_TR2(with_stars):
     width=0.35
 
 
-    x=np.arange(3)
+    x=np.arange(n_groups)
 
 
 
@@ -512,9 +537,9 @@ def plot_TR1_vs_TR2(with_stars):
             )
 
 
-            for i in range(3):
+            for i in range(n_groups):
 
-                for j in range(i+1,3):
+                for j in range(i+1,n_groups):
 
 
                     g1=long[
@@ -579,8 +604,9 @@ def plot_TR1_vs_TR2(with_stars):
 plot_TR1_plus_TR2(False)
 plot_TR1_plus_TR2(True)
 
-plot_TR1_vs_TR2(False)
-plot_TR1_vs_TR2(True)
+if not single_motif:
+    plot_TR1_vs_TR2(False)
+    plot_TR1_vs_TR2(True)
 
 
 # the p-values behind the stars (the plots only show the star code)
@@ -599,7 +625,7 @@ def holm(pvals):
 
 
 # The stars on the plots use the unadjusted p-values, as published. p_holm
-# corrects for the three pairwise species comparisons made for each measure.
+# corrects for the pairwise group comparisons made for each measure.
 stats["p_holm"] = np.nan
 for measure in stats["Measure"].unique():
     rows = stats["Measure"] == measure
