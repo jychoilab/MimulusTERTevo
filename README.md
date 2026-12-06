@@ -48,6 +48,16 @@ run_main_py_VER.sh and run_TRAP_LEW.sh
 
 The same as step 5, restricted to the `ver_*` and `lew_*` files.
 
+### 5b. Read-count table
+05b_make_read_counts.py
+
+Collects the TR1 and TR2 read counts and the E. coli coverage into `TRAP_read_counts.tsv`, the input of step 6. See the notes at the top of the script for what it assumes.
+
+```
+python3 05b_make_read_counts.py --results_dir TRAP_reads_results \
+    --coverage ecoli_coverage/ecoli_coverage.tsv --out TRAP_read_counts.tsv
+```
+
 ### 6. The normalization of TRAP product counts to E. coli genome coverage, statistic analysis, and visualization of data was performed using
 06_normalized_Plots_TRAP_products.py
 
@@ -55,7 +65,7 @@ The same as step 5, restricted to the `ver_*` and `lew_*` files.
 python3 06_normalized_Plots_TRAP_products.py TRAP_read_counts.tsv --outdir plots
 ```
 
-Writes the normalized table, four PDF bar plots, and `TRAP_mannwhitney_tests.tsv` with the two-sided Mann-Whitney U test behind every bracket on the plots (unadjusted p-value).
+Writes the normalized table, four PDF bar plots, and `TRAP_mannwhitney_tests.tsv` with the two-sided Mann-Whitney U test behind every bracket on the plots (unadjusted p-value, and a Holm-adjusted p-value for the three species comparisons of each measure).
 
 ## What main_2.py does
 
@@ -75,4 +85,12 @@ Output:
 * `sample_results.tsv`: one row per read with the chunks, kept chunks, differences and `Class`.
 * `sample_summary.tsv`: one row with the number of reads in each class.
 
-`--verbose` prints the decomposition of every read.
+Options that are off by default, so that the default output is the published analysis:
+
+| Option | Effect |
+| --- | --- |
+| `--distance edit` | count differences as the true minimum edit distance instead of the `difflib` comparison |
+| `--min_repeats N` | require at least N kept chunks before a read is assigned |
+| `--min_explained_frac F` | require the kept chunks to cover at least a fraction F of the read |
+| `--qc_columns` | add `Read_length`, `Explained_frac_6bp` and `Explained_frac_7bp` to the results table |
+| `--verbose` | print the decomposition of every read |
