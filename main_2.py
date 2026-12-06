@@ -34,8 +34,12 @@ parser.add_argument("fastq_gz_file", help="Input FASTQ.gz file")
 # optional - if the name too long leme know
 parser.add_argument("--output_name", default="output_parse",help="Output file header (default: output_parse)")
 parser.add_argument("--max_seq_length", type=int, default=96,help="Reads longer than this are skipped; reads of exactly this length are kept (default: 96)")
-parser.add_argument("--max_chunk_len", type=int, default=10,help="A chunk must be shorter than this to be kept, i.e. the bound is exclusive (default: 10)")
-parser.add_argument("--min_chunk_len", type=int, default=4, help="A chunk must be longer than this to be kept, i.e. the bound is exclusive (default: 4)")
+parser.add_argument("--motifs", nargs="+", default=["AACCGA", "AACCCGA"], metavar="MOTIF",
+                    help="One or two repeat units to look for, on either strand (default: AACCGA AACCCGA, "
+                         "the 6 bp and 7 bp Mimulus repeats). Reads closer to the first are called TR1, "
+                         "reads closer to the second TR2. Two motifs must differ in length")
+parser.add_argument("--max_chunk_len", type=int, default=None,help="A chunk must be shorter than this to be kept, i.e. the bound is exclusive (default: longest motif + 3, which is 10 for the default motifs)")
+parser.add_argument("--min_chunk_len", type=int, default=None, help="A chunk must be longer than this to be kept, i.e. the bound is exclusive (default: shortest motif - 2, which is 4 for the default motifs)")
 parser.add_argument("--max_mutation", type=int, default=2,help="Maximum differences from the motif for a chunk to be kept, inclusive (default: 2)")
 parser.add_argument("--distance", choices=["difflib", "edit"], default="difflib",
                     help="How differences between a chunk and the motif are counted. "
@@ -48,7 +52,7 @@ parser.add_argument("--min_explained_frac", type=float, default=0.0,
                     help="A read is assigned to TR1/TR2 only if the chunks that pass the filters cover at "
                          "least this fraction of the read (default: 0, as published, i.e. no requirement)")
 parser.add_argument("--qc_columns", action="store_true",
-                    help="Append Read_length, Explained_frac_6bp and Explained_frac_7bp after the Class column")
+                    help="Append Read_length and one Explained_frac column per motif (Explained_frac_6bp and Explained_frac_7bp by default) after the Class column")
 parser.add_argument("--verbose", action="store_true",
                     help="Print the per-read decomposition log (several lines per read; off by default)")
 
@@ -69,8 +73,22 @@ qc_columns = args.qc_columns
 
 include_chunks = True  # Always print all columns to TSV file
 
-# List of motifs to examine, 6bbp and 7bp
-default_motifs = ["AACCGA", "AACCCGA"]
+# List of motifs to examine (by default the 6 bp and 7 bp Mimulus repeats)
+default_motifs = [m.upper() for m in args.motifs]
+if len(default_motifs) > 2:
+    sys.exit("ERROR: --motifs takes one or two motifs")
+for m in default_motifs:
+    if not m or set(m) - set("ACGT"):
+        sys.exit(f"ERROR: motif {m!r} must consist of A, C, G and T")
+    if m.count("A") == m.count("T"):
+        # the strand of a read is told from its A and T counts, so the motif needs a majority of one
+        sys.exit(f"ERROR: motif {m} has as many A as T; the strand of a read cannot be told from it")
+if len(default_motifs) == 2 and len(default_motifs[0]) == len(default_motifs[1]):
+    sys.exit("ERROR: two motifs of the same length are not supported (the output columns are named by motif length)")
+if min_chunk_len is None:
+    min_chunk_len = min(len(m) for m in default_motifs) - 2
+if max_chunk_len is None:
+    max_chunk_len = max(len(m) for m in default_motifs) + 3
 
 # IDs of reads that contain a non-ACGT base (cannot be decomposed by TRviz)
 invalid_reads = set()
@@ -438,18 +456,23 @@ def write_merged_results(output_file, all_results, include_chunks=True):
             filtered_bases = sum(len(c) for c in row["Filtered_chunks"].split(",") if c)
             explained_frac[motif_suffix] = filtered_bases / read_length if read_length else 0.0
         
-        # compare 6 and 7 bp based on average mutations per filtered chunk
-        chunks_6bp = merged_row.get("Num_chunks_filtered_6bp", 0)
-        chunks_7bp = merged_row.get("Num_chunks_filtered_7bp", 0)
+        # compare the first and the second motif (6 and 7 bp by default) based on
+        # average mutations per filtered chunk. The variables keep their _6bp/_7bp
+        # names; with --motifs they stand for the first and the second motif, and
+        # with a single motif the second one simply has no chunks.
+        suffix_1 = f"_{len(all_results[0][0])}bp"
+        suffix_2 = f"_{len(all_results[1][0])}bp" if len(all_results) > 1 else None
+        chunks_6bp = merged_row.get(f"Num_chunks_filtered{suffix_1}", 0)
+        chunks_7bp = merged_row.get(f"Num_chunks_filtered{suffix_2}", 0) if suffix_2 else 0
 
         # Optional evidence thresholds. A motif that does not reach them is treated
         # as having no usable chunks. With the defaults (1 and 0.0) nothing changes.
-        if chunks_6bp < min_repeats or explained_frac.get("_6bp", 0.0) < min_explained_frac:
+        if chunks_6bp < min_repeats or explained_frac.get(suffix_1, 0.0) < min_explained_frac:
             chunks_6bp = 0
-        if chunks_7bp < min_repeats or explained_frac.get("_7bp", 0.0) < min_explained_frac:
+        if chunks_7bp < min_repeats or explained_frac.get(suffix_2, 0.0) < min_explained_frac:
             chunks_7bp = 0
-        mutations_6bp = merged_row.get("Mutations_count_6bp", float('inf'))
-        mutations_7bp = merged_row.get("Mutations_count_7bp", float('inf'))
+        mutations_6bp = merged_row.get(f"Mutations_count{suffix_1}", float('inf'))
+        mutations_7bp = merged_row.get(f"Mutations_count{suffix_2}", float('inf'))
 
         # Calculate average mutations per filtered chunk (avoid divide by zero)
         avg_mut_6bp = mutations_6bp / chunks_6bp if chunks_6bp else float('inf')
