@@ -37,6 +37,10 @@ parser.add_argument("--max_seq_length", type=int, default=96,help="Reads longer 
 parser.add_argument("--max_chunk_len", type=int, default=10,help="A chunk must be shorter than this to be kept, i.e. the bound is exclusive (default: 10)")
 parser.add_argument("--min_chunk_len", type=int, default=4, help="A chunk must be longer than this to be kept, i.e. the bound is exclusive (default: 4)")
 parser.add_argument("--max_mutation", type=int, default=2,help="Maximum differences from the motif for a chunk to be kept, inclusive (default: 2)")
+parser.add_argument("--distance", choices=["difflib", "edit"], default="difflib",
+                    help="How differences between a chunk and the motif are counted. "
+                         "difflib (default) reproduces the published analysis; "
+                         "edit uses the true minimum edit distance (Levenshtein)")
 parser.add_argument("--verbose", action="store_true",
                     help="Print the per-read decomposition log (several lines per read; off by default)")
 
@@ -50,6 +54,7 @@ max_chunk_len = args.max_chunk_len
 min_chunk_len = args.min_chunk_len
 allowed_mutations = args.max_mutation
 verbose = args.verbose
+distance_mode = args.distance
 
 include_chunks = True  # Always print all columns to TSV file
 
@@ -73,6 +78,50 @@ def parse_fastq(fastq_file):
     return sequences
 
 
+def edit_mutations(chunk, motif):
+    """
+    Minimum edit distance (Levenshtein) between a chunk of the TRAP product and
+    the perfect motif, with one label per edit. Used with --distance edit.
+
+    Labels are written from the point of view of the product, all with the
+    position in the motif (0-based):
+        {pos}_S_{motif base}{product base}   substitution
+        {pos}_D_{motif base}                 motif base missing from the product
+        {pos}_I_{product base}               extra base in the product, before motif position pos
+    """
+    n, m = len(chunk), len(motif)
+    # dist[i][j] = edit distance between chunk[:i] and motif[:j]
+    dist = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        dist[i][0] = i
+    for j in range(1, m + 1):
+        dist[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            dist[i][j] = min(
+                dist[i - 1][j - 1] + (chunk[i - 1] != motif[j - 1]),
+                dist[i - 1][j] + 1,
+                dist[i][j - 1] + 1,
+            )
+
+    # trace back one optimal alignment, preferring match/substitution
+    mutations = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and dist[i][j] == dist[i - 1][j - 1] + (chunk[i - 1] != motif[j - 1]):
+            if chunk[i - 1] != motif[j - 1]:
+                mutations.append(f"{j - 1}_S_{motif[j - 1]}{chunk[i - 1]}")
+            i, j = i - 1, j - 1
+        elif j > 0 and dist[i][j] == dist[i][j - 1] + 1:
+            mutations.append(f"{j - 1}_D_{motif[j - 1]}")
+            j -= 1
+        else:
+            mutations.append(f"{j}_I_{chunk[i - 1]}")
+            i -= 1
+    mutations.reverse()
+    return mutations
+
+
 def classify_mutation(a, b,chunk_index, total_chunks):
     """
     Classifies the type of mutation between the motif of interest and the TRAP product.
@@ -92,6 +141,9 @@ def classify_mutation(a, b,chunk_index, total_chunks):
     only len(chunk side) changes are counted, so a chunk that is shorter than the
     motif at that point is under-counted.
     """
+    if distance_mode == "edit":
+        return edit_mutations(a, b)
+
     mutations = []
     s = SequenceMatcher(None, a, b)
     
