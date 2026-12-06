@@ -9,6 +9,14 @@ outdir=/kuhpc/work/eeb/n873s703/TRAP_seq_spike_5b/trimmed_files
 
 mkdir -p "${outdir}"
 
+# bbduk drops reads shorter than minlen (default 10). Steps 2 and 4 set
+# minlen=1 but steps 1 and 3 did not, so a read from the TS21 side whose product
+# is shorter than 10 bp is dropped at step 3, while the read of the same product
+# from the HisPR side is kept.
+# MINLEN_LEFT=10 reproduces that published behaviour; run with MINLEN_LEFT=1
+# to treat both orientations the same way.
+MINLEN_LEFT=${MINLEN_LEFT:-10}
+
 # Intermediate files go to a private scratch directory. They used to be written
 # as tmp.fq/tmp1.fq/tmp2.fq in the current directory, so two runs started from
 # the same directory overwrote each other's files.
@@ -35,7 +43,7 @@ do
     bbduk.sh in="${fq}" \
         literal=GACAATCCGTCGAGCAGAGTT \
         k=21 mink=8 ktrim=l \
-        out="${tmpdir}/tmp.fq" hdist=3 rcomp=f ow=t ordered=t
+        out="${tmpdir}/tmp.fq" hdist=3 rcomp=f minlen="${MINLEN_LEFT}" ow=t ordered=t
 
     # 2) reverse complement of the HisPR primer (and everything after it) at the 3' end of those reads
     bbduk.sh in="${tmpdir}/tmp.fq" \
@@ -47,7 +55,7 @@ do
     bbduk.sh in="${tmpdir}/tmp1.fq" \
         literal=CCGAATTCAAACCTGAAACCTGAAACCTGAAACC \
         k=31 mink=12 ktrim=l \
-        out="${tmpdir}/tmp2.fq" hdist=3 rcomp=f ow=t ordered=t
+        out="${tmpdir}/tmp2.fq" hdist=3 rcomp=f minlen="${MINLEN_LEFT}" ow=t ordered=t
 
     # 4) reverse complement of TS21 (and everything after it) at the 3' end of those reads
     bbduk.sh in="${tmpdir}/tmp2.fq" \
