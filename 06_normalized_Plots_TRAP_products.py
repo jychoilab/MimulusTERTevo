@@ -584,7 +584,28 @@ plot_TR1_vs_TR2(True)
 
 
 # the p-values behind the stars (the plots only show the star code)
-pd.DataFrame(stats_rows).to_csv(
+stats = pd.DataFrame(stats_rows)
+
+
+def holm(pvals):
+    """Holm step-down adjustment for one family of tests."""
+    order = np.argsort(pvals)
+    adjusted = np.empty(len(pvals))
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, (len(pvals) - rank) * pvals[i])
+        adjusted[i] = min(1.0, running)
+    return adjusted
+
+
+# The stars on the plots use the unadjusted p-values, as published. p_holm
+# corrects for the three pairwise species comparisons made for each measure.
+stats["p_holm"] = np.nan
+for measure in stats["Measure"].unique():
+    rows = stats["Measure"] == measure
+    stats.loc[rows, "p_holm"] = holm(stats.loc[rows, "p_value"].to_numpy())
+
+stats.to_csv(
     os.path.join(outdir, "TRAP_mannwhitney_tests.tsv"),
     sep="\t",
     index=False
