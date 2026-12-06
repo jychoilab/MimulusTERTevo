@@ -74,8 +74,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--results_dir", required=True, nargs="+",
                         help="Directory (or directories) holding the *_results.tsv files written by main_2.py")
-    parser.add_argument("--coverage", required=True,
-                        help="ecoli_coverage.tsv written by 03ecoli_coverage.sh")
+    parser.add_argument("--coverage", default=None,
+                        help="ecoli_coverage.tsv written by 03ecoli_coverage.sh or run_trap_pipeline.sh. "
+                             "Leave it out for libraries without a spike-in; the coverage column is then NA")
     parser.add_argument("--out", default="TRAP_read_counts.tsv",
                         help="Output table (default: TRAP_read_counts.tsv)")
     parser.add_argument("--mates", choices=["both", "R1", "R2"], default="both",
@@ -100,10 +101,11 @@ def main():
 
     # ---- E. coli coverage per library and mate
     coverage = defaultdict(dict)
-    with open(args.coverage, newline="") as handle:
-        for row in csv.DictReader(handle, delimiter="\t"):
-            library, mate = split_name(row["Sample"])
-            coverage[library][mate] = float(row["Mean_Ecoli_Coverage"])
+    if args.coverage:
+        with open(args.coverage, newline="") as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                library, mate = split_name(row["Sample"])
+                coverage[library][mate] = float(row["Mean_Ecoli_Coverage"])
 
     # ---- combine
     rows = []
@@ -112,14 +114,14 @@ def main():
         if not mates:
             print(f"WARNING: {library} has no {args.mates} results; skipped", file=sys.stderr)
             continue
-        missing = [m for m in mates if m not in coverage.get(library, {})]
+        missing = [m for m in mates if m not in coverage.get(library, {})] if args.coverage else []
         if missing:
             sys.exit(f"ERROR: no E. coli coverage for {library} mate(s) {', '.join(missing)} in {args.coverage}")
         rows.append({
             "Sample": library,
             "TR1_reads": sum(reads[library][m]["TR1"] for m in mates),
             "TR2_reads": sum(reads[library][m]["TR2"] for m in mates),
-            "Combined_E_coli_coverage": sum(coverage[library][m] for m in mates),
+            "Combined_E_coli_coverage": sum(coverage[library][m] for m in mates) if args.coverage else "NA",
             "same_reads": sum(reads[library][m]["same"] for m in mates),
             "NA_reads": sum(reads[library][m]["NA"] for m in mates),
             "Mates": "+".join(mates),
