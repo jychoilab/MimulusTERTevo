@@ -37,7 +37,8 @@ cat trap_out/TRAP_read_counts.tsv
 9. [All options](#9-all-options)
 10. [Running on a Slurm cluster](#10-running-on-a-slurm-cluster)
 11. [Settings of the Mimulus study](#settings-of-the-mimulus-study)
-12. [Error messages](#error-messages)
+12. [Versions](#versions)
+13. [Error messages](#error-messages)
 
 ## 1. Install
 
@@ -398,6 +399,15 @@ The plotting script's default groups are the study's species tags (`car`, `lew`,
 | 6 | `python3 06_normalized_Plots_TRAP_products.py TRAP_read_counts.tsv --outdir plots` | plots and test table |
 
 Under `sbatch`, set `PYTHON_SCRIPT=/path/to/main_2.py` for step 5.
+
+## Versions
+
+| Version | What it is |
+| --- | --- |
+| v1.0 | The scripts as released with the paper. |
+| v1.1 | Fixes to the v1.0 scripts; `run_trap_pipeline.sh`, which counts only reads that carry both primers; options for other primers and repeat units; this guide. |
+
+`git checkout v1.0` gives the scripts exactly as released with the paper. In v1.1, the numbered scripts and `main_2.py` at their default settings give the same counts as v1.0.
 
 ## Error messages
 
