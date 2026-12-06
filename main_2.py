@@ -311,20 +311,24 @@ def write_merged_results(output_file, all_results, include_chunks=True):
     """
     merged_rows = []
     
-    # Get sequence IDs 
-    seq_ids = [row["Sequence_ID"] for row in all_results[0][1]]
-    
-    for seq_id in seq_ids:
+    # Every motif pass walks the same reads in the same order, so row i of each
+    # pass is the same read. Indexing by position replaces the former
+    # next(...) scans, which were O(n^2) in the number of reads and also picked
+    # the wrong row if two reads shared an ID.
+    for idx, first_row in enumerate(all_results[0][1]):
+        seq_id = first_row["Sequence_ID"]
         merged_row = {"Sequence_ID": seq_id}
-        
-        # Get the sequence 
-        first_row = next(r for r in all_results[0][1] if r["Sequence_ID"] == seq_id)
+
+        # Get the sequence
         merged_row["Sequence"] = first_row["Sequence"]
-        
+
         # Add columns for each motif (chunks, filtering info, and mutation count)
         for motif_input, rows in all_results:
-            row = next(r for r in rows if r["Sequence_ID"] == seq_id)
-            
+            row = rows[idx]
+            if row["Sequence_ID"] != seq_id:
+                raise RuntimeError(f"Row order mismatch between motif passes at read {idx}: "
+                                   f"{seq_id} vs {row['Sequence_ID']}")
+
             # columns for either 6 or 7bp (using suffix format)
             motif_suffix = f"_{len(motif_input)}bp"
             if include_chunks:
