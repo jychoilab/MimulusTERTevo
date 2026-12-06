@@ -17,11 +17,13 @@ OUTDIR=/kuhpc/work/eeb/n873s703/TRAP_seq_spike_5b
 
 BAMDIR=${OUTDIR}/bam_single
 STATDIR=${OUTDIR}/stats_single
-TMPDIR=${OUTDIR}/tmp_sam_single
+# not called TMPDIR: that name is read by samtools, mktemp and Slurm, and assigning
+# it here would redirect their temporary files when it is already exported
+SAMDIR=${OUTDIR}/tmp_sam_single
 LOGDIR=${OUTDIR}/logs_single
 
 
-mkdir -p "${BAMDIR}" "${STATDIR}" "${TMPDIR}" "${LOGDIR}"
+mkdir -p "${BAMDIR}" "${STATDIR}" "${SAMDIR}" "${LOGDIR}"
 
 
 ############################################################
@@ -44,7 +46,7 @@ FAILED_SAMPLES=()
 
 shopt -s nullglob
 
-FASTQ_FILES=(${FASTQDIR}/*.fastq.gz)
+FASTQ_FILES=("${FASTQDIR}"/*.fastq.gz)
 
 
 if [ ${#FASTQ_FILES[@]} -eq 0 ]; then
@@ -63,7 +65,7 @@ do
     echo "=========================================="
 
 
-    SAM="${TMPDIR}/${SAMPLE}.sam"
+    SAM="${SAMDIR}/${SAMPLE}.sam"
 
     BAM="${BAMDIR}/${SAMPLE}.sorted.bam"
 
@@ -163,3 +165,6 @@ else
 fi
 
 echo "=========================================="
+
+# a non-zero exit status lets Slurm (or a calling script) see that samples failed
+[ ${#FAILED_SAMPLES[@]} -eq 0 ]
