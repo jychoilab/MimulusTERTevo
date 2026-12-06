@@ -41,6 +41,14 @@ parser.add_argument("--distance", choices=["difflib", "edit"], default="difflib"
                     help="How differences between a chunk and the motif are counted. "
                          "difflib (default) reproduces the published analysis; "
                          "edit uses the true minimum edit distance (Levenshtein)")
+parser.add_argument("--min_repeats", type=int, default=1,
+                    help="A read is assigned to TR1/TR2 only if at least this many chunks pass the filters "
+                         "for that motif (default: 1, as published)")
+parser.add_argument("--min_explained_frac", type=float, default=0.0,
+                    help="A read is assigned to TR1/TR2 only if the chunks that pass the filters cover at "
+                         "least this fraction of the read (default: 0, as published, i.e. no requirement)")
+parser.add_argument("--qc_columns", action="store_true",
+                    help="Append Read_length, Explained_frac_6bp and Explained_frac_7bp after the Class column")
 parser.add_argument("--verbose", action="store_true",
                     help="Print the per-read decomposition log (several lines per read; off by default)")
 
@@ -55,6 +63,9 @@ min_chunk_len = args.min_chunk_len
 allowed_mutations = args.max_mutation
 verbose = args.verbose
 distance_mode = args.distance
+min_repeats = args.min_repeats
+min_explained_frac = args.min_explained_frac
+qc_columns = args.qc_columns
 
 include_chunks = True  # Always print all columns to TSV file
 
@@ -402,6 +413,10 @@ def write_merged_results(output_file, all_results, include_chunks=True):
         # Get the sequence
         merged_row["Sequence"] = first_row["Sequence"]
 
+        # fraction of the read covered by chunks that pass the filters, per motif
+        read_length = len(merged_row["Sequence"])
+        explained_frac = {}
+
         # Add columns for each motif (chunks, filtering info, and mutation count)
         for motif_input, rows in all_results:
             row = rows[idx]
@@ -420,10 +435,19 @@ def write_merged_results(output_file, all_results, include_chunks=True):
             merged_row[f"Num_chunks_filtered{motif_suffix}"] = row["Num_chunks_filtered"]
             merged_row[f"Mutations_count{motif_suffix}"] = row["Mutations_count"]
             merged_row[f"Mutation_details{motif_suffix}"] = row["Mutation_details"]
+            filtered_bases = sum(len(c) for c in row["Filtered_chunks"].split(",") if c)
+            explained_frac[motif_suffix] = filtered_bases / read_length if read_length else 0.0
         
         # compare 6 and 7 bp based on average mutations per filtered chunk
         chunks_6bp = merged_row.get("Num_chunks_filtered_6bp", 0)
         chunks_7bp = merged_row.get("Num_chunks_filtered_7bp", 0)
+
+        # Optional evidence thresholds. A motif that does not reach them is treated
+        # as having no usable chunks. With the defaults (1 and 0.0) nothing changes.
+        if chunks_6bp < min_repeats or explained_frac.get("_6bp", 0.0) < min_explained_frac:
+            chunks_6bp = 0
+        if chunks_7bp < min_repeats or explained_frac.get("_7bp", 0.0) < min_explained_frac:
+            chunks_7bp = 0
         mutations_6bp = merged_row.get("Mutations_count_6bp", float('inf'))
         mutations_7bp = merged_row.get("Mutations_count_7bp", float('inf'))
 
@@ -449,6 +473,12 @@ def write_merged_results(output_file, all_results, include_chunks=True):
                 best_motif = "same"
         
         merged_row["Class"] = best_motif # merge that in
+
+        if qc_columns:
+            merged_row["Read_length"] = read_length
+            for motif_input, _ in all_results:
+                motif_suffix = f"_{len(motif_input)}bp"
+                merged_row[f"Explained_frac{motif_suffix}"] = f"{explained_frac[motif_suffix]:.3f}"
         
         merged_rows.append(merged_row)
     
@@ -469,6 +499,10 @@ def write_merged_results(output_file, all_results, include_chunks=True):
             f"Mutation_details{motif_suffix}"
         ])
     fieldnames.append("Class") 
+    if qc_columns:
+        fieldnames.append("Read_length")
+        for motif_input, _ in all_results:
+            fieldnames.append(f"Explained_frac_{len(motif_input)}bp")
     
     # Write data to TSV file
     with open(output_file, mode="w", newline="") as file:
