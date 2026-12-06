@@ -54,6 +54,9 @@ include_chunks = True  # Always print all columns to TSV file
 # List of motifs to examine, 6bbp and 7bp
 default_motifs = ["AACCGA", "AACCCGA"]
 
+# IDs of reads that contain a non-ACGT base (cannot be decomposed by TRviz)
+invalid_reads = set()
+
 def parse_fastq(fastq_file):
     sequences = []
 
@@ -154,6 +157,26 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
             continue  # Skip sequences larger than 96 or any value of max seq len. bp
         seq_to_analyze = seq
         print(f"\nWorking on: {seq_id}")
+
+        # TRviz raises ValueError on any base other than A/C/G/T (e.g. N), which
+        # used to abort the whole sample before any output was written. Keep the
+        # read in the table as unclassified (Class = NA) instead.
+        if set(seq_to_analyze.upper()) - set("ACGT"):
+            invalid_reads.add(seq_id)
+            all_rows.append({
+                "Sequence_ID": seq_id,
+                "Sequence": seq,
+                "Analyzed_Region": seq_to_analyze,
+                "Pattern_check": "NA",
+                "Chunks": "",
+                "Filtered_chunks": "",
+                "Num_chunks_filtered": 0,
+                "Num_chunks_raw": 0,
+                "Mutations_count": 0,
+                "Mutation_details": "",
+                "problematic_ones": ""
+            })
+            continue
 
         # Determine motif based on C and G count for the first 50bp
         count_A = seq_to_analyze.count("A")
@@ -387,4 +410,7 @@ for motif_input in default_motifs:
 
 # Merge results 
 write_merged_results(f"{output_header}_results.tsv", all_results, True)
+if invalid_reads:
+    print(f"WARNING: {len(invalid_reads)} read(s) contain non-ACGT bases and were left unclassified (Class = NA)",
+          file=sys.stderr)
 print("done, have a nice day")
