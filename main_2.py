@@ -424,6 +424,12 @@ def write_merged_results(output_file, all_results, include_chunks=True):
         writer.writeheader() 
         writer.writerows(merged_rows) 
 
+    # number of reads in each class, for the per-sample summary
+    class_counts = {"TR1": 0, "TR2": 0, "same": 0, "NA": 0}
+    for merged_row in merged_rows:
+        class_counts[merged_row["Class"]] += 1
+    return class_counts
+
 
 
 # Parse the sequences from the fastq.gz file
@@ -441,7 +447,20 @@ for motif_input in default_motifs:
     all_results.append((motif_input, rows))
 
 # Merge results 
-write_merged_results(f"{output_header}_results.tsv", all_results, True)
+class_counts = write_merged_results(f"{output_header}_results.tsv", all_results, True)
+
+# One-line summary per sample, so the read-count table can be built without
+# re-reading the full results file.
+n_total = len(seq_list)
+n_too_long = sum(1 for _, seq in seq_list if max_sequence_length is not None and len(seq) > max_sequence_length)
+summary_fields = ["Sample", "total_reads", "too_long", "analyzed", "non_ACGT",
+                  "TR1_reads", "TR2_reads", "same_reads", "NA_reads"]
+summary_values = [output_header.split("/")[-1], n_total, n_too_long, n_total - n_too_long, len(invalid_reads),
+                  class_counts["TR1"], class_counts["TR2"], class_counts["same"], class_counts["NA"]]
+with open(f"{output_header}_summary.tsv", "w") as fh:
+    fh.write("\t".join(summary_fields) + "\n")
+    fh.write("\t".join(str(v) for v in summary_values) + "\n")
+print(", ".join(f"{k}={v}" for k, v in zip(summary_fields, summary_values)), file=sys.stderr)
 if invalid_reads:
     print(f"WARNING: {len(invalid_reads)} read(s) contain non-ACGT bases and were left unclassified (Class = NA)",
           file=sys.stderr)
