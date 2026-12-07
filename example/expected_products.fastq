@@ -1,0 +1,16 @@
+@forward_side_full_primers side=forward primer5=21 primer3=34
+TCGGTTTCGGTTTCGGTTTCGGTTTCGGTT
++
+IIIIIIIIIIIIIIIIIIIIIIIIIIIIII
+@reverse_side_full_primers side=reverse primer5=34 primer3=21
+AACCCGAAACCCGAAACCCGAAACCCGA
++
+IIIIIIIIIIIIIIIIIIIIIIIIIIII
+@forward_side_short_reverse_primer side=forward primer5=21 primer3=23
+TCGGTTTCGGTTTCGGTTTCGGTTTCGGTTTCGGTT
++
+IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII
+@reverse_side_short_reverse_primer side=reverse primer5=25 primer3=21
+AACCGAAACCGAAACCGAAACCGA
++
+IIIIIIIIIIIIIIIIIIIIIIII

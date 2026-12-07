@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 
+import argparse
+import os
+import re
+import sys
+
 import pandas as pd
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")  # no display on a cluster node
 import matplotlib.pyplot as plt
 from scipy.stats import mannwhitneyu
 
@@ -10,7 +17,33 @@ from scipy.stats import mannwhitneyu
 # INPUT
 # --------------------------------------------------
 
-infile = "TRAP_read_counts.tsv"
+parser = argparse.ArgumentParser(
+    description="Normalize TRAP product counts to spike-in coverage, compare groups of libraries, and plot."
+)
+parser.add_argument(
+    "infile", nargs="?", default="TRAP_read_counts.tsv",
+    help="Tab-separated table with columns Sample, TR1_reads, TR2_reads, "
+         "Combined_E_coli_coverage (default: TRAP_read_counts.tsv)"
+)
+parser.add_argument(
+    "--outdir", default=".",
+    help="Directory for the output tables and PDFs (default: current directory)"
+)
+parser.add_argument(
+    "--groups", default="car,lew,ver",
+    help="Comma-separated tags that tell the groups apart in the sample names, in plotting order "
+         "(default: car,lew,ver). Each sample name must contain exactly one of them"
+)
+parser.add_argument(
+    "--labels", default=None,
+    help="Comma-separated names to show for the groups, in the same order as --groups "
+         "(default: the tags themselves; Cardinalis,Lewisii,Verbenaceus for the default groups)"
+)
+args = parser.parse_args()
+
+infile = args.infile
+outdir = args.outdir
+os.makedirs(outdir, exist_ok=True)
 
 
 # --------------------------------------------------
@@ -21,6 +54,15 @@ df = pd.read_csv(
     infile,
     sep="\t"
 )
+
+required = ["Sample", "TR1_reads", "TR2_reads", "Combined_E_coli_coverage"]
+missing = [c for c in required if c not in df.columns]
+if missing:
+    sys.exit(f"ERROR: {infile} is missing column(s): {', '.join(missing)}")
+
+if not (df["Combined_E_coli_coverage"] > 0).all():
+    bad = df.loc[~(df["Combined_E_coli_coverage"] > 0), "Sample"].tolist()
+    sys.exit(f"ERROR: E. coli coverage is zero or missing for: {', '.join(map(str, bad))}")
 
 
 # --------------------------------------------------
@@ -46,10 +88,23 @@ df["TR2"] = (
 
 
 df.to_csv(
-    "TRAP_normalized_input.tsv",
+    os.path.join(outdir, "TRAP_normalized_input.tsv"),
     sep="\t",
     index=False
 )
+
+# libraries analysed with a single repeat motif have no TR2 reads at all:
+# then only the combined plot is made
+single_motif = bool((df["TR2_reads"] == 0).all())
+
+# log10 of zero is -inf, which silently breaks the bar heights and error bars
+for col in (["TR1_plus_TR2"] if single_motif else ["TR1_plus_TR2", "TR1", "TR2"]):
+    bad = df.loc[~(df[col] > 0), "Sample"].tolist()
+    if bad:
+        sys.exit(
+            f"ERROR: {col} is zero or missing for: {', '.join(map(str, bad))}. "
+            "log10 is undefined for these samples; remove them or decide on a pseudocount first."
+        )
 
 
 
@@ -57,24 +112,39 @@ df.to_csv(
 # Species
 # --------------------------------------------------
 
+# the groups to compare (species in the Mimulus study; any grouping works)
+species_order = [g.strip() for g in args.groups.split(",") if g.strip()]
+
+if len(species_order) < 2 or len(set(species_order)) != len(species_order):
+    sys.exit("ERROR: --groups needs at least two different tags")
+
+if args.labels:
+    species_labels = [x.strip() for x in args.labels.split(",")]
+    if len(species_labels) != len(species_order):
+        sys.exit("ERROR: --labels must have as many names as --groups")
+elif species_order == ["car", "lew", "ver"]:
+    species_labels = ["Cardinalis", "Lewisii", "Verbenaceus"]
+else:
+    species_labels = list(species_order)
+
+n_groups = len(species_order)
+
+# longest tags first, so that a tag contained in another one cannot take its samples
+tag_pattern = "(" + "|".join(re.escape(g) for g in sorted(species_order, key=len, reverse=True)) + ")"
+
 df["Species"] = (
     df["Sample"]
-    .str.extract("(car|lew|ver)")
+    .str.extract(tag_pattern, expand=False)
 )
 
+# a sample whose name has none of the tags used to be dropped from the plots without notice
+unassigned = df.loc[df["Species"].isna(), "Sample"].tolist()
+if unassigned:
+    sys.exit(f"ERROR: cannot tell the group ({'/'.join(species_order)}) from sample name(s): {', '.join(map(str, unassigned))}")
 
-species_order = [
-    "car",
-    "lew",
-    "ver"
-]
-
-
-species_labels = [
-    "Cardinalis",
-    "Lewisii",
-    "Verbenaceus"
-]
+empty = [g for g in species_order if not (df["Species"] == g).any()]
+if empty:
+    sys.exit(f"ERROR: no sample name contains the tag(s): {', '.join(empty)}")
 
 
 
@@ -94,6 +164,33 @@ def p_to_star(p):
         return "*"
     else:
         return "ns"
+
+
+
+# every test that is run, written to TRAP_mannwhitney_tests.tsv at the end
+stats_rows = []
+
+
+def run_test(measure, sp1, sp2, g1, g2):
+
+    u, p = mannwhitneyu(
+        g1,
+        g2,
+        alternative="two-sided"
+    )
+
+    stats_rows.append({
+        "Measure": measure,
+        "Group1": sp1,
+        "Group2": sp2,
+        "n1": len(g1),
+        "n2": len(g2),
+        "U": u,
+        "p_value": p,
+        "Stars": p_to_star(p)
+    })
+
+    return p
 
 
 
@@ -155,7 +252,7 @@ def plot_TR1_plus_TR2(with_stars):
     )
 
 
-    x = np.arange(3)
+    x = np.arange(n_groups)
 
 
     ax.bar(
@@ -210,12 +307,13 @@ def plot_TR1_plus_TR2(with_stars):
     if with_stars:
 
 
-        ymax=max(means)+max(sds)
+        # start above both the error bars and the highest replicate point
+        ymax=max(max(means)+max(sds), temp["log10"].max())+0.1
 
 
-        for k in range(3):
+        for k in range(n_groups):
 
-            for j in range(k+1,3):
+            for j in range(k+1,n_groups):
 
                 g1=temp[
                     temp.Species==species_order[k]
@@ -227,10 +325,12 @@ def plot_TR1_plus_TR2(with_stars):
                 ]["log10"]
 
 
-                _,p=mannwhitneyu(
+                p=run_test(
+                    "TR1_plus_TR2",
+                    species_order[k],
+                    species_order[j],
                     g1,
-                    g2,
-                    alternative="two-sided"
+                    g2
                 )
 
 
@@ -238,9 +338,14 @@ def plot_TR1_plus_TR2(with_stars):
                     ax,
                     k,
                     j,
-                    ymax+k*0.25,
+                    ymax,
                     p_to_star(p)
                 )
+
+                # one height per bracket: with ymax+k*0.25 the car-lew and
+                # car-ver brackets were drawn at the same height, on top of
+                # each other
+                ymax+=0.25
 
 
     plt.tight_layout()
@@ -255,7 +360,7 @@ def plot_TR1_plus_TR2(with_stars):
 
 
     plt.savefig(
-        outfile,
+        os.path.join(outdir, outfile),
         dpi=300,
         bbox_inches="tight"
     )
@@ -308,7 +413,7 @@ def plot_TR1_vs_TR2(with_stars):
     width=0.35
 
 
-    x=np.arange(3)
+    x=np.arange(n_groups)
 
 
 
@@ -432,9 +537,9 @@ def plot_TR1_vs_TR2(with_stars):
             )
 
 
-            for i in range(3):
+            for i in range(n_groups):
 
-                for j in range(i+1,3):
+                for j in range(i+1,n_groups):
 
 
                     g1=long[
@@ -449,10 +554,12 @@ def plot_TR1_vs_TR2(with_stars):
                     ]["log10"]
 
 
-                    _,p=mannwhitneyu(
+                    p=run_test(
+                        condition,
+                        species_order[i],
+                        species_order[j],
                         g1,
-                        g2,
-                        alternative="two-sided"
+                        g2
                     )
 
 
@@ -481,7 +588,7 @@ def plot_TR1_vs_TR2(with_stars):
 
 
     plt.savefig(
-        outfile,
+        os.path.join(outdir, outfile),
         dpi=300,
         bbox_inches="tight"
     )
@@ -497,8 +604,38 @@ def plot_TR1_vs_TR2(with_stars):
 plot_TR1_plus_TR2(False)
 plot_TR1_plus_TR2(True)
 
-plot_TR1_vs_TR2(False)
-plot_TR1_vs_TR2(True)
+if not single_motif:
+    plot_TR1_vs_TR2(False)
+    plot_TR1_vs_TR2(True)
+
+
+# the p-values behind the stars (the plots only show the star code)
+stats = pd.DataFrame(stats_rows)
+
+
+def holm(pvals):
+    """Holm step-down adjustment for one family of tests."""
+    order = np.argsort(pvals)
+    adjusted = np.empty(len(pvals))
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, (len(pvals) - rank) * pvals[i])
+        adjusted[i] = min(1.0, running)
+    return adjusted
+
+
+# The stars on the plots use the unadjusted p-values, as published. p_holm
+# corrects for the pairwise group comparisons made for each measure.
+stats["p_holm"] = np.nan
+for measure in stats["Measure"].unique():
+    rows = stats["Measure"] == measure
+    stats.loc[rows, "p_holm"] = holm(stats.loc[rows, "p_value"].to_numpy())
+
+stats.to_csv(
+    os.path.join(outdir, "TRAP_mannwhitney_tests.tsv"),
+    sep="\t",
+    index=False
+)
 
 
 print("Finished generating TRAP bar plots.")

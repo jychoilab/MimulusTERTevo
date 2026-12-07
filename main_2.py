@@ -2,7 +2,6 @@ import csv
 from trviz.decomposer import Decomposer
 from difflib import SequenceMatcher
 import gzip
-import csv
 import sys
 from Bio import SeqIO
 import argparse
@@ -34,10 +33,28 @@ parser = argparse.ArgumentParser(description="Process trap product")
 parser.add_argument("fastq_gz_file", help="Input FASTQ.gz file")
 # optional - if the name too long leme know
 parser.add_argument("--output_name", default="output_parse",help="Output file header (default: output_parse)")
-parser.add_argument("--max_seq_length", type=int, default=96,help="Maximum sequence length (default: 96)")
-parser.add_argument("--max_chunk_len", type=int, default=10,help="Maximum chunk length (default: 10)")
-parser.add_argument("--min_chunk_len", type=int, default=4, help="Minimum chunk length (default: 4)")
-parser.add_argument("--max_mutation", type=int, default=2,help="Allowed mutations (default: 2)")
+parser.add_argument("--max_seq_length", type=int, default=96,help="Reads longer than this are skipped; reads of exactly this length are kept (default: 96)")
+parser.add_argument("--motifs", nargs="+", default=["AACCGA", "AACCCGA"], metavar="MOTIF",
+                    help="One or two repeat units to look for, on either strand (default: AACCGA AACCCGA, "
+                         "the 6 bp and 7 bp Mimulus repeats). Reads closer to the first are called TR1, "
+                         "reads closer to the second TR2. Two motifs must differ in length")
+parser.add_argument("--max_chunk_len", type=int, default=None,help="A chunk must be shorter than this to be kept, i.e. the bound is exclusive (default: longest motif + 3, which is 10 for the default motifs)")
+parser.add_argument("--min_chunk_len", type=int, default=None, help="A chunk must be longer than this to be kept, i.e. the bound is exclusive (default: shortest motif - 2, which is 4 for the default motifs)")
+parser.add_argument("--max_mutation", type=int, default=2,help="Maximum differences from the motif for a chunk to be kept, inclusive (default: 2)")
+parser.add_argument("--distance", choices=["difflib", "edit"], default="difflib",
+                    help="How differences between a chunk and the motif are counted. "
+                         "difflib (default) reproduces the published analysis; "
+                         "edit uses the true minimum edit distance (Levenshtein)")
+parser.add_argument("--min_repeats", type=int, default=1,
+                    help="A read is assigned to TR1/TR2 only if at least this many chunks pass the filters "
+                         "for that motif (default: 1, as published)")
+parser.add_argument("--min_explained_frac", type=float, default=0.0,
+                    help="A read is assigned to TR1/TR2 only if the chunks that pass the filters cover at "
+                         "least this fraction of the read (default: 0, as published, i.e. no requirement)")
+parser.add_argument("--qc_columns", action="store_true",
+                    help="Append Read_length and one Explained_frac column per motif (Explained_frac_6bp and Explained_frac_7bp by default) after the Class column")
+parser.add_argument("--verbose", action="store_true",
+                    help="Print the per-read decomposition log (several lines per read; off by default)")
 
 args = parser.parse_args()
 
@@ -48,11 +65,33 @@ max_sequence_length = args.max_seq_length
 max_chunk_len = args.max_chunk_len
 min_chunk_len = args.min_chunk_len
 allowed_mutations = args.max_mutation
+verbose = args.verbose
+distance_mode = args.distance
+min_repeats = args.min_repeats
+min_explained_frac = args.min_explained_frac
+qc_columns = args.qc_columns
 
 include_chunks = True  # Always print all columns to TSV file
 
-# List of motifs to examine, 6bbp and 7bp
-default_motifs = ["AACCGA", "AACCCGA"]
+# List of motifs to examine (by default the 6 bp and 7 bp Mimulus repeats)
+default_motifs = [m.upper() for m in args.motifs]
+if len(default_motifs) > 2:
+    sys.exit("ERROR: --motifs takes one or two motifs")
+for m in default_motifs:
+    if not m or set(m) - set("ACGT"):
+        sys.exit(f"ERROR: motif {m!r} must consist of A, C, G and T")
+    if m.count("A") == m.count("T"):
+        # the strand of a read is told from its A and T counts, so the motif needs a majority of one
+        sys.exit(f"ERROR: motif {m} has as many A as T; the strand of a read cannot be told from it")
+if len(default_motifs) == 2 and len(default_motifs[0]) == len(default_motifs[1]):
+    sys.exit("ERROR: two motifs of the same length are not supported (the output columns are named by motif length)")
+if min_chunk_len is None:
+    min_chunk_len = min(len(m) for m in default_motifs) - 2
+if max_chunk_len is None:
+    max_chunk_len = max(len(m) for m in default_motifs) + 3
+
+# IDs of reads that contain a non-ACGT base (cannot be decomposed by TRviz)
+invalid_reads = set()
 
 def parse_fastq(fastq_file):
     sequences = []
@@ -68,15 +107,72 @@ def parse_fastq(fastq_file):
     return sequences
 
 
+def edit_mutations(chunk, motif):
+    """
+    Minimum edit distance (Levenshtein) between a chunk of the TRAP product and
+    the perfect motif, with one label per edit. Used with --distance edit.
+
+    Labels are written from the point of view of the product, all with the
+    position in the motif (0-based):
+        {pos}_S_{motif base}{product base}   substitution
+        {pos}_D_{motif base}                 motif base missing from the product
+        {pos}_I_{product base}               extra base in the product, before motif position pos
+    """
+    n, m = len(chunk), len(motif)
+    # dist[i][j] = edit distance between chunk[:i] and motif[:j]
+    dist = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        dist[i][0] = i
+    for j in range(1, m + 1):
+        dist[0][j] = j
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            dist[i][j] = min(
+                dist[i - 1][j - 1] + (chunk[i - 1] != motif[j - 1]),
+                dist[i - 1][j] + 1,
+                dist[i][j - 1] + 1,
+            )
+
+    # trace back one optimal alignment, preferring match/substitution
+    mutations = []
+    i, j = n, m
+    while i > 0 or j > 0:
+        if i > 0 and j > 0 and dist[i][j] == dist[i - 1][j - 1] + (chunk[i - 1] != motif[j - 1]):
+            if chunk[i - 1] != motif[j - 1]:
+                mutations.append(f"{j - 1}_S_{motif[j - 1]}{chunk[i - 1]}")
+            i, j = i - 1, j - 1
+        elif j > 0 and dist[i][j] == dist[i][j - 1] + 1:
+            mutations.append(f"{j - 1}_D_{motif[j - 1]}")
+            j -= 1
+        else:
+            mutations.append(f"{j}_I_{chunk[i - 1]}")
+            i -= 1
+    mutations.reverse()
+    return mutations
+
+
 def classify_mutation(a, b,chunk_index, total_chunks):
     """
     Classifies the type of mutation between the motif of interest and the TRAP product.
     inputs:
-        a (str): Original sequence (motif).
-        b (str): Mutated sequence (TRAP product).
+        a (str): chunk of the TRAP product (this is how the function is called).
+        b (str): the perfect motif.
     
-    then return list: A list of mutation descriptions (substitution, insertion, or deletion).
+    then return list: A list of mutation descriptions (substitution, insertion, or deletion),
+    written from the point of view of the product:
+        {pos}_S_{motif base}{product base}   substitution
+        {pos}_D_{motif bases}                motif base(s) missing from the product
+        {pos}_I_{product base}               extra base in the product
+    Positions for S and I are in the chunk, positions for D are in the motif.
+
+    Note: difflib.SequenceMatcher is a longest-matching-block comparison, not a
+    minimum edit distance. In a 'replace' block whose two sides differ in length
+    only len(chunk side) changes are counted, so a chunk that is shorter than the
+    motif at that point is under-counted.
     """
+    if distance_mode == "edit":
+        return edit_mutations(a, b)
+
     mutations = []
     s = SequenceMatcher(None, a, b)
     
@@ -124,8 +220,8 @@ def classify_mutation(a, b,chunk_index, total_chunks):
 
 def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
     """
-    Analyzes each sequence in the sequence list, determines motif by C/G content,
-    and identifies mutations relative to the chosen motif.
+    Analyzes each sequence in the sequence list, picks the motif orientation from
+    the A/T content of the read, and identifies mutations relative to that motif.
     
     seq_list (list): List of tuples (ID, sequence) to be analyzed.
     default_motif (str): Default motif to use if C and G counts are equal.
@@ -144,18 +240,52 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
     if count_A_motif < count_T_motif: # initial motif is T
         motif_T=default_motif
         motif_A=default_motif.translate(trans_table)[::-1]
-    print("motif_T", motif_T)
-    print("motif_A",motif_A)
+    if verbose:
+        print("motif_T", motif_T)
+        print("motif_A",motif_A)
+
+    # One decomposer for the whole run (it used to be rebuilt for every read)
+    tr_decomposer = Decomposer()
+    # TRAP libraries are dominated by identical reads; analyse each distinct
+    # sequence once and reuse the result.
+    cache = {}
 
     for seq_id, seq in seq_list:
-        # Only analyze sequences that are exactly max_sequence_length bp
-        print("max_sequence_length",max_sequence_length)
+        # Only analyze sequences that are at most max_sequence_length bp
         if max_sequence_length is not None and len(seq) > max_sequence_length:
             continue  # Skip sequences larger than 96 or any value of max seq len. bp
         seq_to_analyze = seq
-        print(f"\nWorking on: {seq_id}")
+        if verbose:
+            print(f"\nWorking on: {seq_id}")
 
-        # Determine motif based on C and G count for the first 50bp
+        cached = cache.get(seq)
+        if cached is not None:
+            row = dict(cached)
+            row["Sequence_ID"] = seq_id
+            all_rows.append(row)
+            continue
+
+        # TRviz raises ValueError on any base other than A/C/G/T (e.g. N), which
+        # used to abort the whole sample before any output was written. Keep the
+        # read in the table as unclassified (Class = NA) instead.
+        if set(seq_to_analyze.upper()) - set("ACGT"):
+            invalid_reads.add(seq_id)
+            all_rows.append({
+                "Sequence_ID": seq_id,
+                "Sequence": seq,
+                "Analyzed_Region": seq_to_analyze,
+                "Pattern_check": "NA",
+                "Chunks": "",
+                "Filtered_chunks": "",
+                "Num_chunks_filtered": 0,
+                "Num_chunks_raw": 0,
+                "Mutations_count": 0,
+                "Mutation_details": "",
+                "problematic_ones": ""
+            })
+            continue
+
+        # Determine strand from the A and T counts of the read
         count_A = seq_to_analyze.count("A")
         count_T = seq_to_analyze.count("T")
 
@@ -193,13 +323,14 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
         #     else:
         #         motif = "AACCGA"
         
-        print(f"Motif chosen for this sequence: {motif} (C={count_A}, G={count_T})")
+        if verbose:
+            print(f"Motif chosen for this sequence: {motif} (A={count_A}, T={count_T})")
 
-        # cut chunks using only the first 50bp
-        tr_decomposer = Decomposer()
+        # cut the whole read into chunks
         chunks = tr_decomposer.decompose(seq_to_analyze, motif)
 
-        print("chunks",chunks)
+        if verbose:
+            print("chunks",chunks)
 
         num_chunks = len(chunks)
         all_chunks = []
@@ -270,6 +401,7 @@ def analyze_sequences(seq_list, default_motif, max_sequence_length=None):
             "problematic_ones": ";".join(problematic) # problematic one
         }
 
+        cache[seq] = row
         all_rows.append(row)
 
     return all_rows
@@ -288,20 +420,28 @@ def write_merged_results(output_file, all_results, include_chunks=True):
     """
     merged_rows = []
     
-    # Get sequence IDs 
-    seq_ids = [row["Sequence_ID"] for row in all_results[0][1]]
-    
-    for seq_id in seq_ids:
+    # Every motif pass walks the same reads in the same order, so row i of each
+    # pass is the same read. Indexing by position replaces the former
+    # next(...) scans, which were O(n^2) in the number of reads and also picked
+    # the wrong row if two reads shared an ID.
+    for idx, first_row in enumerate(all_results[0][1]):
+        seq_id = first_row["Sequence_ID"]
         merged_row = {"Sequence_ID": seq_id}
-        
-        # Get the sequence 
-        first_row = next(r for r in all_results[0][1] if r["Sequence_ID"] == seq_id)
+
+        # Get the sequence
         merged_row["Sequence"] = first_row["Sequence"]
-        
+
+        # fraction of the read covered by chunks that pass the filters, per motif
+        read_length = len(merged_row["Sequence"])
+        explained_frac = {}
+
         # Add columns for each motif (chunks, filtering info, and mutation count)
         for motif_input, rows in all_results:
-            row = next(r for r in rows if r["Sequence_ID"] == seq_id)
-            
+            row = rows[idx]
+            if row["Sequence_ID"] != seq_id:
+                raise RuntimeError(f"Row order mismatch between motif passes at read {idx}: "
+                                   f"{seq_id} vs {row['Sequence_ID']}")
+
             # columns for either 6 or 7bp (using suffix format)
             motif_suffix = f"_{len(motif_input)}bp"
             if include_chunks:
@@ -313,12 +453,26 @@ def write_merged_results(output_file, all_results, include_chunks=True):
             merged_row[f"Num_chunks_filtered{motif_suffix}"] = row["Num_chunks_filtered"]
             merged_row[f"Mutations_count{motif_suffix}"] = row["Mutations_count"]
             merged_row[f"Mutation_details{motif_suffix}"] = row["Mutation_details"]
+            filtered_bases = sum(len(c) for c in row["Filtered_chunks"].split(",") if c)
+            explained_frac[motif_suffix] = filtered_bases / read_length if read_length else 0.0
         
-        # compare 6 and 7 bp based on average mutations per filtered chunk
-        chunks_6bp = merged_row.get("Num_chunks_filtered_6bp", 0)
-        chunks_7bp = merged_row.get("Num_chunks_filtered_7bp", 0)
-        mutations_6bp = merged_row.get("Mutations_count_6bp", float('inf'))
-        mutations_7bp = merged_row.get("Mutations_count_7bp", float('inf'))
+        # compare the first and the second motif (6 and 7 bp by default) based on
+        # average mutations per filtered chunk. The variables keep their _6bp/_7bp
+        # names; with --motifs they stand for the first and the second motif, and
+        # with a single motif the second one simply has no chunks.
+        suffix_1 = f"_{len(all_results[0][0])}bp"
+        suffix_2 = f"_{len(all_results[1][0])}bp" if len(all_results) > 1 else None
+        chunks_6bp = merged_row.get(f"Num_chunks_filtered{suffix_1}", 0)
+        chunks_7bp = merged_row.get(f"Num_chunks_filtered{suffix_2}", 0) if suffix_2 else 0
+
+        # Optional evidence thresholds. A motif that does not reach them is treated
+        # as having no usable chunks. With the defaults (1 and 0.0) nothing changes.
+        if chunks_6bp < min_repeats or explained_frac.get(suffix_1, 0.0) < min_explained_frac:
+            chunks_6bp = 0
+        if chunks_7bp < min_repeats or explained_frac.get(suffix_2, 0.0) < min_explained_frac:
+            chunks_7bp = 0
+        mutations_6bp = merged_row.get(f"Mutations_count{suffix_1}", float('inf'))
+        mutations_7bp = merged_row.get(f"Mutations_count{suffix_2}", float('inf'))
 
         # Calculate average mutations per filtered chunk (avoid divide by zero)
         avg_mut_6bp = mutations_6bp / chunks_6bp if chunks_6bp else float('inf')
@@ -342,6 +496,12 @@ def write_merged_results(output_file, all_results, include_chunks=True):
                 best_motif = "same"
         
         merged_row["Class"] = best_motif # merge that in
+
+        if qc_columns:
+            merged_row["Read_length"] = read_length
+            for motif_input, _ in all_results:
+                motif_suffix = f"_{len(motif_input)}bp"
+                merged_row[f"Explained_frac{motif_suffix}"] = f"{explained_frac[motif_suffix]:.3f}"
         
         merged_rows.append(merged_row)
     
@@ -362,12 +522,24 @@ def write_merged_results(output_file, all_results, include_chunks=True):
             f"Mutation_details{motif_suffix}"
         ])
     fieldnames.append("Class") 
+    if qc_columns:
+        fieldnames.append("Read_length")
+        for motif_input, _ in all_results:
+            fieldnames.append(f"Explained_frac_{len(motif_input)}bp")
     
     # Write data to TSV file
     with open(output_file, mode="w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames, delimiter='\t')
+        # lineterminator="\n": the csv module writes Windows line endings (\r\n) by
+        # default, which leaves an invisible \r on the Class column for awk/grep/cut
+        writer = csv.DictWriter(file, fieldnames=fieldnames, delimiter='\t', lineterminator="\n")
         writer.writeheader() 
         writer.writerows(merged_rows) 
+
+    # number of reads in each class, for the per-sample summary
+    class_counts = {"TR1": 0, "TR2": 0, "same": 0, "NA": 0}
+    for merged_row in merged_rows:
+        class_counts[merged_row["Class"]] += 1
+    return class_counts
 
 
 
@@ -381,10 +553,26 @@ seq_list=parse_fastq(fastq_gz_file)
 # run analysis for each motif
 all_results = []
 for motif_input in default_motifs:
-    print(f"Analyzing motif: {motif_input}")
+    print(f"Analyzing motif: {motif_input}", file=sys.stderr)
     rows = analyze_sequences(seq_list, motif_input, max_sequence_length)
     all_results.append((motif_input, rows))
 
 # Merge results 
-write_merged_results(f"{output_header}_results.tsv", all_results, True)
+class_counts = write_merged_results(f"{output_header}_results.tsv", all_results, True)
+
+# One-line summary per sample, so the read-count table can be built without
+# re-reading the full results file.
+n_total = len(seq_list)
+n_too_long = sum(1 for _, seq in seq_list if max_sequence_length is not None and len(seq) > max_sequence_length)
+summary_fields = ["Sample", "total_reads", "too_long", "analyzed", "non_ACGT",
+                  "TR1_reads", "TR2_reads", "same_reads", "NA_reads"]
+summary_values = [output_header.split("/")[-1], n_total, n_too_long, n_total - n_too_long, len(invalid_reads),
+                  class_counts["TR1"], class_counts["TR2"], class_counts["same"], class_counts["NA"]]
+with open(f"{output_header}_summary.tsv", "w") as fh:
+    fh.write("\t".join(summary_fields) + "\n")
+    fh.write("\t".join(str(v) for v in summary_values) + "\n")
+print(", ".join(f"{k}={v}" for k, v in zip(summary_fields, summary_values)), file=sys.stderr)
+if invalid_reads:
+    print(f"WARNING: {len(invalid_reads)} read(s) contain non-ACGT bases and were left unclassified (Class = NA)",
+          file=sys.stderr)
 print("done, have a nice day")
